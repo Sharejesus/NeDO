@@ -2,10 +2,8 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from ..kernels import kernels
 from ..state import ContactPairs, ContactSnapshot
-from ..warp_utils import KernelLauncher, from_torch
-from .dat import DAT
-from .hash import Detector, query_bipartite
 from .topology import contact_filter_keys, mesh_topology
 
 
@@ -63,13 +61,17 @@ class BodyDAT:
             edges_i32=edges.int().contiguous(),
         )
         self.solver_config = replace(solver_config, vt_buffer_size=None, ee_buffer_size=None)
+        self.kernels = kernels(body.device)
 
         det_model = self._build_detector_mesh(cloth, body, body_faces, body_edges, solver_config.filter_rings)
-        self.detector = Detector(det_model, self.solver_config)
-        self.dat = DAT(self.model, query_radius=solver_config.query_radius, gamma=solver_config.dat_gamma)
-        self.faces_wp = from_torch(self.model.faces_i32)
-        self.edges_wp = from_torch(self.model.edges_i32)
-        self.pressure_launcher = KernelLauncher()
+        self.detector = self.kernels.Detector(det_model, self.solver_config)
+        self.dat = self.kernels.DAT(self.model, query_radius=solver_config.query_radius, gamma=solver_config.dat_gamma)
+        if self.kernels.NAME == "warp":
+            from ..warp_utils import KernelLauncher, from_torch
+
+            self.faces_wp = from_torch(self.model.faces_i32)
+            self.edges_wp = from_torch(self.model.edges_i32)
+            self.pressure_launcher = KernelLauncher()
         self._current_buf = torch.empty_like(rest)
         self._proposal_buf = torch.empty_like(rest)
         self.snapshot = None
@@ -138,7 +140,7 @@ class BodyDAT:
     @torch.no_grad()
     def detect(self, positions):
         reference = positions.clone()
-        pairs = self.detector.detect(reference, self.dat.query_radius, capture=positions.is_cuda)
+        pairs = self.detector.detect(reference, self.dat.query_radius, capture=self.kernels.NAME == "warp" and positions.is_cuda)
         keep_vt = self.surface_vertices[pairs.vertex_ids]
         if self.config.self_contact:
             keep_ee = torch.ones_like(pairs.edge_a, dtype=torch.bool)
@@ -155,7 +157,7 @@ class BodyDAT:
             vt_f = self.small_face_map[vt_f]
             ee_a = self.small_edge_map[ee_a]
             ee_b = self.small_edge_map[ee_b]
-            lv, lf, lea, leb = query_bipartite(
+            lv, lf, lea, leb = self.kernels.query_bipartite(
                 reference, self.nv, self.cloth_edges_i32, self.large_faces, self.large_edges,
                 self.dat.query_radius, self.solver_config.edge_eps)
             if lv.numel():

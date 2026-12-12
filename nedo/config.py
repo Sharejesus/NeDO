@@ -95,9 +95,10 @@ def load_config(path: str | Path) -> Config:
 
 
 def resolve_device() -> torch.device:
-    if not torch.cuda.is_available():
-        raise RuntimeError("NeDO requires a CUDA GPU")
-    return torch.device("cuda", torch.cuda.current_device())
+    """NVIDIA/AMD (cuda), Intel (xpu), Apple (mps) or CPU; override with NEDO_DEVICE."""
+    from .backend import resolve_device as _resolve
+
+    return _resolve()
 
 
 def inference_weights(checkpoint):

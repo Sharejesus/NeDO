@@ -10,10 +10,11 @@ import torch
 import yaml
 
 from examples.scenes import generated_scene
+from nedo.backend import backend_name, synchronize
 from nedo.collision.joint import JointBodyConfig
 from nedo.collision.topology import morton_mesh_permutation
 from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config, resolve_device
-from nedo.energy import StitchEnergy
+from nedo.kernels import kernels
 from nedo.model import ModelBuilder, TetModelBuilder
 from nedo.nn.network import LearnedOptimizer
 from nedo.scene import Scene
@@ -58,7 +59,7 @@ def with_scene_constraints(energy, scene: Scene, plan: dict):
     if not (scene.stitch_indices.numel() or ids.numel()):
         return energy
     stiffness = plan["stitch_stiffness"] if scene.stitch_indices.numel() else 0.0
-    return StitchEnergy(
+    return kernels(scene.rest.device).StitchEnergy(
         energy, scene.stitch_indices, scene.stitch_ratios, stiffness, ids, attachment_stiffness,
     )
 
@@ -127,8 +128,11 @@ class RolloutRecorder:
         self.inv_perm = inv_perm
         self.skin = skin
         save_shape = (len(skin[0]), 3) if skin is not None else cloth_shape
-        self.positions = torch.empty((max_frames, *save_shape), dtype=torch.float32, pin_memory=True)
-        self.bodies = torch.empty((max_frames, *body_shape), dtype=torch.float32, pin_memory=True)
+        # Pinned host memory enables asynchronous copies on CUDA/ROCm; other devices use pageable memory.
+        pin = torch.cuda.is_available()
+        self.positions = torch.empty((max_frames, *save_shape), dtype=torch.float32, pin_memory=pin)
+        self.bodies = torch.empty((max_frames, *body_shape), dtype=torch.float32, pin_memory=pin)
+        self.device = None
         self.saved_steps: list[int] = []
 
     def record(self, frame: int, cloth: torch.Tensor, body: torch.Tensor):
@@ -140,12 +144,14 @@ class RolloutRecorder:
             ordered = cloth[self.inv_perm]
         else:
             ordered = cloth
+        self.device = ordered.device
         self.positions[idx].copy_(ordered, non_blocking=True)
         self.bodies[idx].copy_(body, non_blocking=True)
         self.saved_steps.append(frame)
 
     def save(self, out: Path, *, faces, body_faces, components, face_components=None, dt, save_stride, result):
-        torch.cuda.synchronize()
+        if self.device is not None:
+            synchronize(self.device)
         count = len(self.saved_steps)
         payload = {
             "positions": self.positions[:count].numpy(),
@@ -168,6 +174,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
+    print(f"device: {device}, backend: {backend_name(device)}", flush=True)
     plan, config, scene = load_plan_and_scene(path, device)
 
     weights = inference_weights(load_checkpoint(checkpoint_path))
@@ -219,7 +226,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     )
     solver.energy = with_scene_constraints(solver.energy, scene, plan)
 
-    has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
+    has_attachments = getattr(solver.energy, "is_stitch", False) and solver.energy.attachment_ids.numel() > 0
     previous_body = scene.body_at(0)
     joint_body = None
     if "body_motion" in plan:

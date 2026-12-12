@@ -33,6 +33,8 @@ def _stitch_constraints(
 
 
 class StitchEnergy:
+    is_stitch = True
+
     def __init__(self, base, indices, ratios, stiffness, attachment_ids, attachment_stiffness):
         wp.init()
         self.base = base
