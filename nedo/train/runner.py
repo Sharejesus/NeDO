@@ -8,7 +8,7 @@ import torch
 
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
 from ..nn.network import LearnedOptimizer
-from .batch import TrainingBatch
+from .batch import TrainingBatch, _use_compile
 from .pool import EpisodePool
 
 
@@ -32,6 +32,9 @@ def contact_scale(config, step: int) -> float:
 
 def build_optimizers(network, config):
     rate = learning_rate(config, 0)
+    device = next(network.parameters()).device
+    # CUDA Graph capture (and therefore `capturable`) is only available on CUDA/ROCm devices.
+    graphable = device.type == "cuda"
     matrix = []
     other = []
     output_ids = {id(p) for head in (network.direction_head, network.scale_head)
@@ -42,7 +45,7 @@ def build_optimizers(network, config):
         else:
             other.append(parameter)
     optimizers = {"adamw": torch.optim.AdamW(other, lr=rate, weight_decay=config.weight_decay,
-                                             fused=True, capturable=True)}
+                                             fused=True if graphable else None, capturable=graphable)}
     if matrix:
         optimizers["muon"] = torch.optim.Muon(matrix, lr=rate, weight_decay=config.weight_decay,
                                               adjust_lr_fn="match_rms_adamw")
@@ -66,7 +69,8 @@ class GraphedOptimizers:
             optimizer = optimizers["muon"]
             for group in optimizer.param_groups:
                 group["lr"] = torch.tensor(float(group["lr"]), device=device)
-            optimizer.step = torch.compile(optimizer.step, mode="default", fullgraph=True)
+            if _use_compile(device):
+                optimizer.step = torch.compile(optimizer.step, mode="default", fullgraph=True)
         if device.type == "cuda" and "adamw" in optimizers:
             for group in optimizers["adamw"].param_groups:
                 group["capturable"] = True

@@ -1,7 +1,7 @@
 import torch
 
 from ..collision.joint import BodyDAT
-from ..energy import cross_contact, scalar_terms
+from ..energy import scalar_terms
 from ..state import History
 
 
@@ -42,7 +42,7 @@ class JointBody:
 
     def _pressure(self, cloth, previous, *, gradient, current=None, out=None):
         config = self.config
-        return cross_contact(
+        return self.joint.kernels.cross_contact(
             self.joint,
             cloth,
             self.positions,

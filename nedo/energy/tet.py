@@ -63,6 +63,8 @@ def _tet_gradient(
 class TetEnergy:
     """Add Stable Neo-Hookean tetrahedral elasticity to the base physical objective."""
 
+    is_stitch = False
+
     def __init__(self, base):
         wp.init()
         model = base.model

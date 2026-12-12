@@ -1,43 +1,31 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
-import warp as wp
 
-from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
-from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
-from ..nn.fused import FusedOptimizer
+from ..energy import scalar_terms
+from ..kernels import kernels
 from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
-from ..warp_utils import KernelLauncher, warp_stream
 
 _INIT_MODES = {"inertial": 0, "adaptive": 1, "gravity": 2}
 
 
-@wp.kernel(enable_backward=False)
-def _predict_step(
-    positions: wp.array[wp.vec3],
-    velocity: wp.array[wp.vec3],
-    previous_velocity: wp.array[wp.vec3],
-    vel_scale: float,
-    dt: float,
-    gravity_step: float,
-    mode: int,
-    inertial: wp.array[wp.vec3],
-    target: wp.array[wp.vec3],
-):
-    i = wp.tid()
-    v = velocity[i]
-    inert = positions[i] + vel_scale * v
-    inertial[i] = inert
+def _predict_torch(positions, velocity, previous_velocity, vel_scale, dt, gravity_step, mode, inertial, target):
+    """PyTorch version of the ``_predict_step`` Warp kernel."""
+    inert = positions + vel_scale * velocity
+    inertial.copy_(inert)
     if mode == 0 or gravity_step == 0.0:
-        target[i] = inert
-    elif mode == 2:
-        target[i] = wp.vec3(inert[0], inert[1] - gravity_step, inert[2])
+        target.copy_(inert)
+        return
+    if mode == 2:
+        dy = torch.full_like(inert[:, 1], gravity_step)
     else:
-        dy = wp.clamp((previous_velocity[i][1] - v[1]) * dt, 0.0, gravity_step)
-        target[i] = wp.vec3(inert[0], inert[1] - dy, inert[2])
+        dy = ((previous_velocity[:, 1] - velocity[:, 1]) * dt).clamp(0.0, gravity_step)
+    result = inert.clone()
+    result[:, 1] = inert[:, 1] - dy
+    target.copy_(result)
 
 
 @dataclass(frozen=True)
@@ -59,22 +47,33 @@ class Solver:
         self.has_pins = self.pin_indices.numel() > 0
         self.prescribe_pins = prescribe_pins
         self.config = config or SolverConfig()
+        self.kernels = kernels(model.rest.device)
+        self.portable = self.kernels.NAME == "portable"
+        if self.portable and self.config.cuda_graph:
+            # CUDA Graph capture and the fused Triton network are NVIDIA-only accelerations.
+            self.config = replace(self.config, cuda_graph=False)
         self._fused_cache = None
         self.iteration_graph = None
-        self._launcher = KernelLauncher()
+        if self.portable:
+            self._launcher = None
+        else:
+            from ..warp_utils import KernelLauncher
+
+            self._launcher = KernelLauncher()
         volumetric = model.tets is not None
-        base_energy = Energy(model, self.config)
-        self.energy = TetEnergy(base_energy) if volumetric else base_energy
+        base_energy = self.kernels.Energy(model, self.config)
+        self.energy = self.kernels.TetEnergy(base_energy) if volumetric else base_energy
         if detector is not None:
             detector.model = model
             detector.config = self.config
             self.detector = detector
         else:
-            self.detector = SurfaceDetector(model, self.config) if volumetric else Detector(model, self.config)
+            detector_class = self.kernels.SurfaceDetector if volumetric else self.kernels.Detector
+            self.detector = detector_class(model, self.config)
         if body_query is not None:
             self.body_query = body_query
         else:
-            self.body_query = BodyContactQuery(body_faces) if len(body_faces) else None
+            self.body_query = self.kernels.BodyContactQuery(body_faces) if len(body_faces) else None
         self._empty_pairs = ContactPairs(
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
@@ -90,7 +89,7 @@ class Solver:
         if not network.training:
             self.inference_network()
         if self.config.dat:
-            self.dat = DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
+            self.dat = self.kernels.DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
             # Cap learned log_scale to DAT's single-step displacement radius to prevent runaway scale feedback.
             self.max_log_scale = math.log(0.5 * self.dat.gamma * self.dat.query_radius)
         else:
@@ -128,6 +127,10 @@ class Solver:
         return projected
 
     def inference_network(self):
+        if self.portable:
+            return self.network
+        from ..nn.fused import FusedOptimizer
+
         if not FusedOptimizer.supports(self.network):
             return self.network
         version = (id(self.network), tuple(p._version for p in self.network.parameters()))
@@ -146,6 +149,19 @@ class Solver:
         if target_out is None:
             target_out = inertial_out if (mode == 0 or gravity_step == 0.0) else torch.empty_like(state.positions)
         prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
+        if self.portable:
+            _predict_torch(state.positions, state.velocity, prev_vel, float(dt * damping), float(dt),
+                           float(gravity_step), int(mode), inertial_out, target_out)
+            if self.has_pins:
+                inertial_out[self.pin_indices] = control.pin_targets
+                if target_out is not inertial_out:
+                    target_out[self.pin_indices] = control.pin_targets
+            return inertial_out, target_out
+        import warp as wp
+
+        from ..warp_utils import warp_stream
+        from .kernels import _predict_step
+
         with wp.ScopedStream(warp_stream(state.positions.device), sync_enter=False, sync_exit=False):
             self._launcher.launch(
                 _predict_step,
@@ -170,7 +186,7 @@ class Solver:
 
     @torch.no_grad()
     def prepare(self, state: State, control: Control):
-        if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
+        if control.attachment_targets is not None and getattr(self.energy, "is_stitch", False):
             self.energy.targets = control.attachment_targets
         if self.prescribe_pins and self.has_pins:
             state.positions = self.constrain(state.positions, control)
@@ -312,7 +328,7 @@ class Solver:
                 state.velocity = graph.state.velocity.clone()
                 state.previous_velocity = graph.state.previous_velocity.clone()
                 graph.store(state, materialize_snapshot=False)
-                if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
+                if control.attachment_targets is not None and getattr(self.energy, "is_stitch", False):
                     self.energy.targets = control.attachment_targets
                 state.collision_snapshot = self.detect(state.candidate)
                 return self._step_graph(

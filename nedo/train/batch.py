@@ -2,22 +2,52 @@ from dataclasses import dataclass
 import math
 
 import torch
-from torch.autograd.function import once_differentiable
-import warp as wp
+import os
 
-from ..collision.body import BodyShape, allocate_contact_outputs, contact_point, query_components
-from ..energy.kernels import EnergyTrajectory, trajectory_energy, trajectory_gradient, trajectory_total_energy
-from ..energy.physical import EnergyTerms, set_trajectory_state
+from ..backend import use_portable
 from ..nn.network import MeshGraph, forward_packed, packed_node_features
 from ..solver.solver import StepResult
-from ..state import BodyContact, ContactSnapshot, History
-from ..warp_utils import from_torch, warp_stream
+from ..state import ContactSnapshot, History
 
-
-wp.set_module_options({"enable_backward": False, "fuse_fp": False})
-
-_TOTAL_ENERGY_BINS = 256
 _MAX_STATIC_BUCKETS = 16
+
+
+def _impl(device):
+    """Batched energy/query implementation for ``device`` (Warp on NVIDIA, PyTorch elsewhere)."""
+    if use_portable(device):
+        from . import batch_portable as module
+    else:
+        from . import batch_warp as module
+    return module
+
+
+def _use_compile(device) -> bool:
+    """torch.compile + CUDA Graph buckets need a CUDA/ROCm device; elsewhere run eagerly."""
+    choice = os.environ.get("NEDO_COMPILE", "auto").strip().lower()
+    if choice in ("0", "false", "off"):
+        return False
+    if choice in ("1", "true", "on"):
+        return True
+    return torch.device(device).type == "cuda"
+
+
+def cache_episode_trajectory(episode):
+    """Cache static per-frame energy data on an episode (no-op for the portable backend)."""
+    return _impl(episode.state.positions.device).cache_episode_trajectory(episode)
+
+
+def query_body_batch(queries, candidate, body_next, body_current):
+    return _impl(candidate.device).query_body_batch(queries, candidate, body_next, body_current)
+
+
+def detect_batch(detectors, positions, radius):
+    if not detectors:
+        return []
+    return _impl(positions[0].device).detect_batch(detectors, positions, radius)
+
+
+def BatchedEnergy(episodes, body_stiffness, cloth_stiffness):  # noqa: N802 - kept as the original class name
+    return _impl(episodes[0].state.positions.device).BatchedEnergy(episodes, body_stiffness, cloth_stiffness)
 
 
 @dataclass
@@ -41,272 +71,6 @@ class EpisodeCache:
         self.grad = None
         self.grad_key = None
         self.pending_grad = None
-
-
-@wp.kernel
-def _physical_energy_batch(trajectories: wp.array[EnergyTrajectory]):
-    row, index = wp.tid()
-    t = trajectories[row]
-    if index < t.count:
-        trajectory_energy(index, t, True)
-
-
-@wp.kernel
-def _physical_gradient_batch(trajectories: wp.array[EnergyTrajectory]):
-    row, index = wp.tid()
-    t = trajectories[row]
-    if index < t.count:
-        trajectory_gradient(index, t)
-
-
-@wp.kernel
-def _physical_total_energy_batch(trajectories: wp.array[EnergyTrajectory]):
-    row, index = wp.tid()
-    t = trajectories[row]
-    if index < t.count:
-        trajectory_total_energy(index, t)
-
-
-class _TotalEnergy(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, candidate, total, summed_gradient, node_ids):
-        ctx.save_for_backward(summed_gradient, node_ids)
-        return total
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_output):
-        summed_gradient, node_ids = ctx.saved_tensors
-        return grad_output[node_ids, None] * summed_gradient, None, None, None
-
-
-class _TrajectoryBatchBuffer:
-    """Ring buffer of pinned host + device EnergyTrajectory arrays to avoid per-step alloc/ctypes churn."""
-
-    def __init__(self, slots: int = 4):
-        self._slots = slots
-        self._cursor = 0
-        self._capacity = 0
-        self._device = None
-        self._ring = []
-
-    def _ensure(self, count: int, device: torch.device):
-        if count <= self._capacity and device == self._device:
-            return
-        self._capacity = max(count, self._capacity * 2, 8)
-        self._device = device
-        c_type = EnergyTrajectory.ctype
-        dev_str = str(device)
-        self._ring = []
-        for _ in range(self._slots):
-            host = wp.empty(self._capacity, dtype=EnergyTrajectory, device="cpu", pinned=device.type == "cuda")
-            dev = wp.empty(self._capacity, dtype=EnergyTrajectory, device=dev_str)
-            buf = (c_type * self._capacity).from_address(host.ptr)
-            self._ring.append((host, dev, buf))
-
-    def upload(self, device: torch.device, ctype_list) -> wp.array:
-        n = len(ctype_list)
-        self._ensure(n, device)
-        host, dev, buf = self._ring[self._cursor]
-        self._cursor = (self._cursor + 1) % self._slots
-        for i, ct in enumerate(ctype_list):
-            buf[i] = ct
-        wp.copy(dev, host, count=n)
-        return dev
-
-
-_TRAJECTORY_BUFFER = _TrajectoryBatchBuffer()
-
-
-def _patch_vec3_1d(arr, ptr: int, n: int):
-    arr.data = ptr
-    arr.grad = 0
-    arr.shape[0] = n
-    arr.strides[0] = 12
-    arr.ndim = 1
-
-
-def _patch_f32_2d(arr, ptr: int, rows: int, cols: int):
-    arr.data = ptr
-    arr.grad = 0
-    arr.shape[0] = rows
-    arr.shape[1] = cols
-    arr.strides[0] = cols * 4
-    arr.strides[1] = 4
-    arr.ndim = 2
-
-
-def cache_episode_trajectory(episode):
-    """Build and cache the static per-frame EnergyTrajectory ctypes template on an episode."""
-    cache = getattr(episode, "_cache", None)
-    if cache is None:
-        return
-    state = episode.state
-    inertial = state.inertial.contiguous()
-    current = state.positions.contiguous()
-    trajectory = episode.solver.energy.build_trajectory(
-        state.body_contact, state.collision_snapshot.contacts, 0.0, 0.0)
-    trajectory.inertial = from_torch(inertial, dtype=wp.vec3)
-    trajectory.current = from_torch(current, dtype=wp.vec3)
-    cache.trajectory_ct = trajectory.__ctype__()
-    cache.bins = episode.solver.energy.bins
-    cache.pair_count = len(trajectory.vertices) + len(trajectory.first_edges)
-    cache.refs = (state.body_contact, state.collision_snapshot, inertial, current)
-    cache.clear_gradient()
-
-
-@wp.kernel
-def _closest_batch(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.vec3], next: wp.array2d[wp.vec3],
-                   faces: wp.array2d[wp.int32], meshes: wp.array[wp.uint64],
-                   points: wp.array2d[wp.vec3], motion: wp.array2d[wp.vec3], ids: wp.array2d[wp.int64],
-                   bary: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3], clearance: wp.array2d[float]):
-    row, i = wp.tid()
-    p, d, face, weights, n, gap = contact_point(candidate[row, i], current[row], next[row], faces, meshes[row], 1.0e8)
-    points[row, i] = p
-    motion[row, i] = d
-    ids[row, i] = face
-    bary[row, i] = weights
-    normals[row, i] = n
-    clearance[row, i] = gap
-
-
-@torch.no_grad()
-def query_body_batch(queries, candidate, body_next, body_current):
-    with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
-        ids = [query.refit(body_next[row], update_bounds=False) for row, query in enumerate(queries)]
-        meshes = torch.tensor(ids, dtype=torch.int64).to(candidate.device, non_blocking=True)
-        tensors, outputs = allocate_contact_outputs(candidate)
-        wp.launch(_closest_batch, candidate.shape[:2], inputs=[
-            from_torch(candidate, dtype=wp.vec3), from_torch(body_current, dtype=wp.vec3),
-            from_torch(body_next, dtype=wp.vec3), from_torch(queries[0].faces),
-            from_torch(meshes, dtype=wp.uint64)], outputs=outputs)
-        shape_count = len(queries[0].components)
-        if shape_count == 1:
-            return [BodyContact.single(*(tensor[row] for tensor in tensors)) for row in range(len(candidate))]
-        shapes = wp.array([shape for query in queries for shape in query.shapes],
-                          dtype=BodyShape, device=str(candidate.device))
-        collisions = query_components(candidate, body_next, body_current, shapes, shape_count)
-    return [BodyContact(*(tensor[row] for tensor in (*tensors, *collisions))) for row in range(len(candidate))]
-
-
-@torch.no_grad()
-def detect_batch(detectors, positions, radius):
-    if not detectors:
-        return []
-    if len(set(detectors)) != len(detectors):
-        return [detector.detect(x, radius, capture=False) for detector, x in zip(detectors, positions)]
-    queries = [detector.get_query(x.float(), radius, detector.config.edge_eps, capture=False)
-               for detector, x in zip(detectors, positions)]
-    summaries = torch.stack([query.run(x) for query, x in zip(queries, positions)]).tolist()
-    return [detector.collect_pairs(query, counts) for detector, query, counts in zip(detectors, queries, summaries)]
-
-
-class BatchedEnergy:
-    def __init__(self, episodes, body_stiffness, cloth_stiffness):
-        self.episodes = episodes
-        self.sizes = [len(e.solver.model.rest) for e in episodes]
-        self.bins = max(e.solver.energy.bins for e in episodes)
-        self.body_stiffness = float(body_stiffness)
-        self.cloth_stiffness = float(cloth_stiffness)
-        self.ctypes = []
-        self.counts = []
-        for episode in episodes:
-            cache = getattr(episode, "_cache", None)
-            ct = None if cache is None else cache.trajectory_ct
-            if ct is None:
-                trajectory = episode.solver.energy.build_trajectory(
-                    episode.state.body_contact, episode.state.collision_snapshot.contacts,
-                    self.body_stiffness, self.cloth_stiffness if episode.cloth_contact else 0.0)
-                ct = trajectory.__ctype__()
-                bins = episode.solver.energy.bins
-                pair_count = len(trajectory.vertices) + len(trajectory.first_edges)
-            else:
-                bins = cache.bins
-                pair_count = cache.pair_count
-            cloth_k = self.cloth_stiffness if episode.cloth_contact else 0.0
-            count = max(bins, pair_count) if cloth_k else bins
-            ct.body_k = self.body_stiffness
-            ct.cloth_k = cloth_k
-            ct.count = count
-            self.ctypes.append(ct)
-            self.counts.append(count)
-        self.count = max(self.counts)
-
-    def _patch_io(self, candidate, grad, inertial, current, *, rows=None, values=None):
-        cand_ptr = candidate.data_ptr()
-        grad_ptr = grad.data_ptr()
-        in_ptr = None if inertial is None else inertial.data_ptr()
-        cur_ptr = None if current is None else current.data_ptr()
-        val_ptr = None if values is None else values.data_ptr()
-        val_row_bytes = _TOTAL_ENERGY_BINS * 4
-        selected_set = None if rows is None else set(rows)
-        active = []
-        max_count = 0
-        offset = 0
-        for row, (ct, size, count) in enumerate(zip(self.ctypes, self.sizes, self.counts)):
-            if selected_set is None or row in selected_set:
-                byte_off = offset * 12
-                _patch_vec3_1d(ct.x, cand_ptr + byte_off, size)
-                if in_ptr is not None:
-                    _patch_vec3_1d(ct.inertial, in_ptr + byte_off, size)
-                if cur_ptr is not None:
-                    _patch_vec3_1d(ct.current, cur_ptr + byte_off, size)
-                if val_ptr is not None:
-                    _patch_f32_2d(ct.values, val_ptr + row * val_row_bytes, 1, _TOTAL_ENERGY_BINS)
-                _patch_vec3_1d(ct.summed_gradient, grad_ptr + byte_off, size)
-                active.append(ct)
-                if count > max_count:
-                    max_count = count
-            offset += size
-        return active, max_count
-
-    @torch.no_grad()
-    def gradient(self, candidate, inertial=None, current=None, rows=None, out=None):
-        grad = torch.zeros_like(candidate) if out is None else out.zero_()
-        active, max_count = self._patch_io(candidate, grad, inertial, current, rows=rows)
-        if active:
-            with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
-                dev_arr = _TRAJECTORY_BUFFER.upload(candidate.device, active)
-                wp.launch(_physical_gradient_batch, (len(active), max_count), inputs=[dev_arr])
-        return grad
-
-    @torch.no_grad()
-    def total_and_gradient(self, candidate, inertial=None, current=None):
-        values = candidate.new_zeros((len(self.sizes), _TOTAL_ENERGY_BINS))
-        grad = torch.zeros_like(candidate)
-        active, max_count = self._patch_io(candidate, grad, inertial, current, values=values)
-        with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
-            dev_arr = _TRAJECTORY_BUFFER.upload(candidate.device, active)
-            wp.launch(_physical_total_energy_batch, (len(active), max_count), inputs=[dev_arr])
-        return values.sum(-1), grad
-
-    def total_energy(self, candidate, node_ids, inertial=None, current=None):
-        total, grad = self.total_and_gradient(candidate, inertial, current)
-        return _TotalEnergy.apply(candidate, total, grad, node_ids), grad
-
-    @torch.no_grad()
-    def raw(self, candidate, inertial, current):
-        values = candidate.new_zeros((len(self.sizes), 8, self.bins))
-        gradients = candidate.new_zeros((8, len(candidate), 3))
-        trajectories = [
-            e.solver.energy.build_trajectory(
-                e.state.body_contact, e.state.collision_snapshot.contacts,
-                self.body_stiffness, self.cloth_stiffness if e.cloth_contact else 0.0)
-            for e in self.episodes]
-        offset = 0
-        for row, (trajectory, size) in enumerate(zip(trajectories, self.sizes)):
-            nodes = slice(offset, offset + size)
-            set_trajectory_state(trajectory, candidate[nodes], inertial[nodes], current[nodes],
-                                 values[row], gradients[:, nodes])
-            offset += size
-        with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
-            dev_arr = wp.array(trajectories, dtype=EnergyTrajectory, device=str(candidate.device))
-            wp.launch(_physical_energy_batch, (len(self.sizes), self.count), inputs=[dev_arr])
-        return values.sum(-1), gradients
-
-    def terms(self, candidate, inertial, current, node_ids):
-        values, gradients = self.raw(candidate, inertial, current)
-        return EnergyTerms.apply(candidate, values, gradients, node_ids)
 
 
 def join_graphs(graphs):
@@ -514,12 +278,21 @@ class _StaticGraphBucket:
 class TrainingBatch:
     def __init__(self, network):
         self.network = network
-        self.features = torch.compile(packed_node_features, dynamic=True)
-        self.forward = torch.compile(lambda *args: forward_packed(network, *args), dynamic=True)
+        self._compiled = None
         self._compiled_combined = None
         self._buckets = {}
         self._capture_stream = None
         self._static_grads = None
+
+    def _kernels(self, device):
+        """(features, forward) callables: compiled on CUDA/ROCm, eager elsewhere."""
+        if not _use_compile(device):
+            return packed_node_features, lambda *args: forward_packed(self.network, *args)
+        if self._compiled is None:
+            network = self.network
+            self._compiled = (torch.compile(packed_node_features, dynamic=True),
+                              torch.compile(lambda *args: forward_packed(network, *args), dynamic=True))
+        return self._compiled
 
     def _ensure_static_grads(self):
         if self._static_grads is None:
@@ -537,7 +310,7 @@ class TrainingBatch:
         return self._static_grads
 
     def _get_bucket(self, batch_size: int, n_verts: int, n_edges: int, device: torch.device):
-        if device.type != "cuda" or not self.network.training:
+        if not _use_compile(device) or not self.network.training:
             return None
         # Ensure n_cap > n_verts strictly (>= 64 dummy vertices) and tie e_cap to 8 * n_cap.
         n_cap = max(4096, ((n_verts + 64 + 4095) // 4096) * 4096)
@@ -651,10 +424,11 @@ class TrainingBatch:
                           torch.cat([s.history.last_update[0] for s in states]),
                           torch.cat([s.history.log_scale for s in states]))
 
-        features, raw_gradient = self.features(
+        features_fn, forward_fn = self._kernels(candidate.device)
+        features, raw_gradient = features_fn(
             gradient=gradient, history=history, pinned=pinned,
             lengths=lengths, node_ids=node_ids)
-        updates, log_scales = self.forward(features, graph, history.log_scale, lengths, node_ids)
+        updates, log_scales = forward_fn(features, graph, history.log_scale, lengths, node_ids)
         proposal = candidate + updates
         if pins is not None:
             proposal[pins] = targets

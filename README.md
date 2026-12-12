@@ -25,6 +25,43 @@ conda env create -f environment.yml
 conda activate nedo
 ```
 
+### Other GPUs and CPUs (AMD, Intel, Apple, ARM)
+
+NeDO has two interchangeable implementations of its simulation kernels, with the same physics:
+
+| Backend    | Runs on                                                          | Used by default                                   |
+|------------|------------------------------------------------------------------|---------------------------------------------------|
+| `warp`     | NVIDIA GPUs (NVIDIA Warp + Triton + CUDA Graphs)                 | on NVIDIA GPUs when `warp-lang` and `triton` are installed |
+| `portable` | any device PyTorch supports: NVIDIA, AMD ROCm, Intel XPU, Apple MPS, CPU (x86-64 / ARM) | everywhere else                                   |
+
+The `portable` backend is a pure PyTorch port of the `warp` kernels. It uses the same formulas, the same
+float32 precision and the same contact detection (identical candidate pairs), so trajectories agree with
+the `warp` backend to float32 rounding (see `tests/`). It is slower than the NVIDIA-specific path because it
+does not use fused kernels or CUDA Graphs.
+
+To use it, install the PyTorch build for your hardware from [pytorch.org](https://pytorch.org/get-started/locally/), then the
+remaining dependencies (`warp-lang` is optional and only used on NVIDIA GPUs):
+
+```bash
+python -m pip install numpy scipy PyYAML trimesh smplx
+```
+
+The device is chosen automatically (CUDA/ROCm, then Intel XPU, then Apple MPS, then CPU). Environment variables
+override the choices:
+
+| Variable       | Values                                  | Meaning                                                     |
+|----------------|-----------------------------------------|-------------------------------------------------------------|
+| `NEDO_DEVICE`  | e.g. `cuda:1`, `xpu`, `mps`, `cpu`      | Device to run on                                            |
+| `NEDO_BACKEND` | `auto` (default), `warp`, `portable`    | Kernel implementation (`portable` also works on NVIDIA GPUs) |
+| `NEDO_COMPILE` | `auto` (default), `0`, `1`              | `torch.compile` of the training network (default: CUDA/ROCm only) |
+
+`infer.py` prints the device and backend it uses. To run the parity tests (they compare both backends and
+need `warp-lang`, `triton` and `pytest`; on a machine without CUDA they run Warp on the CPU):
+
+```bash
+python -m pytest tests
+```
+
 Optional dependencies for rendering videos:
 
 ```bash
@@ -160,10 +197,12 @@ python train.py --config train.yaml --output outputs/train --resume outputs/trai
 nedo/
 ├── checkpoints/        # Pretrained weights
 ├── examples/           # Scene configs and builders
+├── tests/              # Backend parity and portability tests
 ├── nedo/               # Core library
-│   ├── collision/      # Broad-phase, body BVH, and DAT
+│   ├── collision/      # Broad-phase, body BVH, and DAT (Warp/Triton backend)
 │   ├── energy/         # Elasticity, contact, and stitches
 │   ├── nn/             # Neural network
+│   ├── portable/       # Pure PyTorch backend for non-NVIDIA devices
 │   ├── solver/         # Solver and CUDA Graph
 │   └── train/          # Self-supervised training loop, dataset, and SMPL helpers
 ├── config.yaml         # Default configuration

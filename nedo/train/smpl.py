@@ -7,8 +7,8 @@ from scipy.spatial import cKDTree
 import torch
 import trimesh
 
-from ..collision.body import BodyContactQuery
 from ..config import resolve_device
+from ..kernels import kernels
 
 
 _SMPL_FILES = {
@@ -154,6 +154,7 @@ def transfer_smplx(raw, canonical_root, model_path, clearance):
     shift = _body_translation(source_body, target_body)
     template = torch.tensor(np.asarray(raw["lbs"]["v"]), dtype=torch.float32) + shift
     device = resolve_device()
+    BodyContactQuery = kernels(device).BodyContactQuery
     source_query = BodyContactQuery(source_faces.to(device))
     target_query = BodyContactQuery(model["faces"].to(device))
     old = source_query.query(template.to(device), (source_body + shift).to(device))

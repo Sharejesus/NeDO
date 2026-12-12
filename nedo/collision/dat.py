@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted and modified from Newton (https://github.com/newton-physics/newton).
 
-from dataclasses import dataclass
-
 import torch
 import warp as wp
 
 from ..state import ContactSnapshot
+from .projection import Projection
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .separators import ee_division_plane, plane_truncation_t, separation_eps, vt_division_plane
 
@@ -16,12 +15,6 @@ wp.set_module_options({"enable_backward": False})
 
 # Conservative slack for division_plane's 5% minimum ratio (1 / (1 - 0.05) ~= 1 / 0.94).
 _MARGIN_SCALE = wp.constant(1.0 / 0.94)
-
-
-@dataclass(frozen=True)
-class Projection:
-    positions: torch.Tensor
-    needs_refresh: torch.Tensor
 
 
 @wp.func

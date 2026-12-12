@@ -4,9 +4,7 @@
 
 import torch
 import warp as wp
-from trimesh.geometry import faces_to_edges
-from trimesh.graph import connected_component_labels
-
+from .mesh_components import components
 from ..state import BodyContact, ContactPlanes
 from ..warp_utils import KernelLauncher, device_from_torch, from_torch, warp_stream
 
@@ -47,15 +45,7 @@ def triangle_closest_point(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3):
     return closest, bary
 
 
-def _components(faces):
-    triangles = faces.detach().cpu().numpy()
-    vertex_labels = connected_component_labels(faces_to_edges(triangles))
-    groups = {}
-    for index, label in enumerate(vertex_labels[triangles[:, 0]]):
-        groups.setdefault(label, []).append(index)
-    if len(groups) == 1:
-        return [faces]
-    return [torch.as_tensor(triangles[indices], device=faces.device) for indices in groups.values()]
+_components = components
 
 
 @wp.struct
